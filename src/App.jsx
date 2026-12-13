@@ -5,8 +5,12 @@ import { readExcelFileToRows, parseReport, detectReportMultiplier } from './pars
 import { buildCodeSummaryTable, calculateGrandTotals } from './tables';
 import { readComparisonWorkbook, parseComparisonSheet, runStage2CrossCheck } from './crosscheck';
 import { exportStage1ToExcel, exportStage2ToExcel } from './exportXLS';
+import ThreeFileComparison from './components/ThreeFileComparison';
 
 export default function App() {
+  // Which feature is on screen: 'summary' (Work Summary, original) or 'compare' (Three-File Comparison)
+  const [mode, setMode] = useState('summary');
+
   // Stage 1 (BEMS) State
   const [bemsFile, setBemsFile] = useState(null);
   const [rawRows, setRawRows] = useState([]);
@@ -241,7 +245,24 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2.5">
-            {bemsFile && (
+            <div className="flex items-center gap-1.5 rounded-xl border border-[#E7E4F0] bg-[#F8F7FC] p-1">
+              {[
+                ['summary', 'Work Summary'],
+                ['compare', 'Three-File Comparison'],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setMode(key)}
+                  className={`mt-0! px-3! py-1.5! rounded-lg! text-xs! font-semibold! cursor-pointer transition ${
+                    mode === key ? 'bg-[#8E83C9]! text-white!' : 'bg-transparent! text-[#737486]! hover:text-[#30313A]!'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {mode === 'summary' && bemsFile && (
               <button
                 type="button"
                 onClick={handleResetAll}
@@ -255,7 +276,7 @@ export default function App() {
       </header>
 
       {/* Main Content Container */}
-      <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-10 pb-20 flex-1">
+      <main className={`max-w-6xl w-full mx-auto px-4 sm:px-6 pt-10 pb-20 flex-1 ${mode === 'summary' ? '' : 'hidden'}`}>
         {/* Hero Heading */}
         <div className="text-center max-w-2xl mx-auto mb-8">
           <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#30313A]">
@@ -722,6 +743,11 @@ export default function App() {
             onProcessAnother={handleResetAll}
           />
         )}
+      </main>
+
+      {/* Feature 2 — kept mounted (hidden) so its uploads survive switching tabs */}
+      <main className={`max-w-6xl w-full mx-auto px-4 sm:px-6 pt-10 pb-20 flex-1 ${mode === 'compare' ? '' : 'hidden'}`}>
+        <ThreeFileComparison />
       </main>
 
       {/* Minimal Footer */}
