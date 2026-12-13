@@ -1,7 +1,9 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { readExcelFileToRows, parseReport, detectReportMultiplier } from '../parser';
 import { buildCodeSummaryTable } from '../tables';
-import { readComparisonWorkbook, parseComparisonSheet, runStage2CrossCheck } from '../crosscheck';
+import { readComparisonWorkbook, runStage2CrossCheck } from '../crosscheck';
+import { parsePfmsWorkbook, looksLikeConvertedPdf } from '../pfmsFlexible';
+import { detectPeriod, periodLabel, derivedMonthLabel, endMonthKey } from '../period';
 import { deriveMonthlyRows, describeDerivation, finalizeComparison, STATUS_LABELS, NOTE_LABELS } from '../derive';
 import { exportThreeFileToExcel } from '../exportFeature2';
 
@@ -21,6 +23,9 @@ const STATUS_STYLES = {
   MISSING_IN_BEMS: 'bg-[#C65C65]/15 text-[#C65C65]',
   NIL_IN_BOTH: 'bg-[#F1EFFA] text-[#737486]',
 };
+
+const TARGET_GRANT = '038';
+const safeName = (text) => String(text).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'Period';
 
 const UploadIcon = () => (
   <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -122,7 +127,7 @@ export default function ThreeFileComparison() {
   const [file1, setFile1] = useState(null); // { name, size, format, rawRows, multiplier }
   const [file2, setFile2] = useState(null);
   const [pfms, setPfms] = useState(null); // { name, size, format, workbook, sheet }
-  const [labels, setLabels] = useState({ file1: 'Jan–Nov', file2: 'Jan–Oct', derived: 'November' });
+  const [overrides, setOverrides] = useState({}); // labels the user typed; they win over auto-detected ones
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
@@ -150,7 +155,8 @@ export default function ThreeFileComparison() {
         setError(`Could not find valid 4-digit Object Head codes in ${file.name}. Please verify the file.`);
         return;
       }
-      const slot = { name: file.name, size: formatFileSize(file.size), format: ext.toUpperCase(), rawRows, multiplier };
+      const period = detectPeriod(sheetRows);
+      const slot = { name: file.name, size: formatFileSize(file.size), format: ext.toUpperCase(), rawRows, multiplier, period };
       (which === 1 ? setFile1 : setFile2)(slot);
     } catch {
       setError(`Unable to read ${file.name}. Make sure it is not password-protected or corrupted.`);
@@ -171,7 +177,7 @@ export default function ThreeFileComparison() {
         size: formatFileSize(file.size),
         format: ext.toUpperCase(),
         workbook,
-        sheet: workbook.sheetNames[workbook.sheetNames.length - 1],
+        sheet: looksLikeConvertedPdf(workbook.sheetNames) ? 'ALL' : workbook.sheetNames[workbook.sheetNames.length - 1],
       });
     } catch {
       setError('Unable to read the PFMS Classified Abstract file. Please verify the workbook format.');
@@ -192,6 +198,7 @@ export default function ThreeFileComparison() {
     setError('');
     setSearch('');
     setFilter('all');
+    setOverrides({});
   };
 
   // ---- calculations (all derived from state, nothing shared with Feature 1) ----
@@ -206,15 +213,48 @@ export default function ThreeFileComparison() {
     () => (file1 && file2 ? describeDerivation(derivedRows, file1.multiplier, file2.multiplier) : []),
     [file1, file2, derivedRows]
   );
-  const allWarnings =
-    file1 && file2 && file1.name === file2.name
-      ? [{ level: 'warn', text: 'File 1 and File 2 have the same name. Make sure you uploaded two different reports.' }, ...warnings]
-      : warnings;
 
-  const pfmsItems = useMemo(
-    () => (pfms ? parseComparisonSheet(pfms.workbook.sheetsMap[pfms.sheet] || []) : []),
-    [pfms]
-  );
+  const pfmsParsed = useMemo(() => (pfms ? parsePfmsWorkbook(pfms.workbook, pfms.sheet) : null), [pfms]);
+  const pfmsItems = useMemo(() => (pfmsParsed ? pfmsParsed.items : []), [pfmsParsed]);
+
+  // ---- labels: typed by user > detected from the files > neutral default ----
+  const autoLabels = {
+    file1: file1?.period ? periodLabel(file1.period) : null,
+    file2: file2?.period ? periodLabel(file2.period) : null,
+    derived:
+      derivedMonthLabel(file1?.period, file2?.period) ||
+      (pfmsParsed?.period ? periodLabel(pfmsParsed.period) : null),
+  };
+  const defaultLabels = { file1: 'File 1', file2: 'File 2', derived: 'Derived period' };
+  const labels = {
+    file1: overrides.file1 ?? autoLabels.file1 ?? defaultLabels.file1,
+    file2: overrides.file2 ?? autoLabels.file2 ?? defaultLabels.file2,
+    derived: overrides.derived ?? autoLabels.derived ?? defaultLabels.derived,
+  };
+  const extraWarnings = [];
+  if (file1 && file2 && file1.name === file2.name) {
+    extraWarnings.push({ level: 'warn', text: 'File 1 and File 2 have the same name. Make sure you uploaded two different reports.' });
+  }
+  if (file1?.period && file2?.period && endMonthKey(file1.period) <= endMonthKey(file2.period)) {
+    extraWarnings.push({
+      level: 'warn',
+      text: `File 1 (${periodLabel(file1.period)}) should cover a later period than File 2 (${periodLabel(file2.period)}). The files may be swapped.`,
+    });
+  }
+  if (file1?.period && pfmsParsed?.period && endMonthKey(file1.period) !== endMonthKey(pfmsParsed.period)) {
+    extraWarnings.push({
+      level: 'warn',
+      text: `The PFMS report covers ${periodLabel(pfmsParsed.period)}, but File 1 ends ${periodLabel({ kind: 'end', end: file1.period.end }).replace('up to ', '')}. Check you uploaded the matching month.`,
+    });
+  }
+  if (pfmsParsed?.figuresIn && !/^actuals?$/i.test(pfmsParsed.figuresIn)) {
+    extraWarnings.push({
+      level: 'warn',
+      text: `PFMS figures are labelled “${pfmsParsed.figuresIn}”, but TallyTrace reads them as exact ₹.`,
+    });
+  }
+  const allWarnings = [...extraWarnings, ...warnings];
+
   const final = useMemo(() => {
     if (!pfms || derivedRows.length === 0) return null;
     return finalizeComparison(runStage2CrossCheck(derivedRows, pfmsItems, 1), derivedRows);
@@ -253,9 +293,9 @@ export default function ThreeFileComparison() {
   );
 
   const stepLabels = [
-    `Upload File 1 (${labels.file1})`,
-    `Upload File 2 (${labels.file2})`,
-    `Upload PFMS (${labels.derived})`,
+    'Upload File 1 (BEMS)',
+    'Upload File 2 (BEMS)',
+    'Upload File 3 (PFMS)',
     'Review & Export',
   ];
 
@@ -276,10 +316,10 @@ export default function ThreeFileComparison() {
     <>
       <div className="text-center max-w-2xl mx-auto mb-8">
         <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#30313A]">
-          {final ? 'Your three-file comparison is ready!' : 'Work out a single month from two cumulative reports.'}
+          {final ? 'Your three-file comparison is ready!' : 'Work out one period from two cumulative reports.'}
         </h1>
         <p className="mt-2.5 text-sm sm:text-base text-[#737486] leading-relaxed">
-          Subtract the earlier cumulative BEMS report from the later one to get the month, then check it against the PFMS Classified Abstract.
+          Subtract the earlier cumulative BEMS report from the later one to get the period in between, then check it against the PFMS Classified Abstract.
         </p>
       </div>
 
@@ -328,17 +368,17 @@ export default function ThreeFileComparison() {
 
       {/* Period labels */}
       <div className="bg-white rounded-2xl border border-[#E7E4F0] px-6 py-4 mb-4 flex flex-wrap items-center gap-x-6 gap-y-3 text-xs text-[#737486]">
-        <span className="font-semibold text-[#30313A]">Period labels</span>
+        <span className="font-semibold text-[#30313A]">Period labels <span className="font-normal">(auto-filled from the files when possible — edit anytime)</span></span>
         {[
-          ['file1', 'File 1 (later, cumulative)'],
-          ['file2', 'File 2 (earlier, cumulative)'],
-          ['derived', 'Month being derived'],
+          ['file1', 'File 1 (later report)'],
+          ['file2', 'File 2 (earlier report)'],
+          ['derived', 'Period being derived'],
         ].map(([key, text]) => (
           <label key={key} className="flex items-center gap-2">
             {text}
             <input
               value={labels[key]}
-              onChange={(e) => setLabels((prev) => ({ ...prev, [key]: e.target.value }))}
+              onChange={(e) => setOverrides((prev) => ({ ...prev, [key]: e.target.value }))}
               className="w-28 rounded-lg border border-[#E7E4F0] bg-[#F8F7FC] px-2.5 py-1 text-xs text-[#30313A]"
             />
           </label>
@@ -350,7 +390,7 @@ export default function ThreeFileComparison() {
         <div className="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-[#E7E4F0]">
           <UploadCard
             step={1}
-            title={`File 1 · BEMS ${labels.file1}`}
+            title={`File 1 · BEMS · ${labels.file1}`}
             readyLabel="Validated"
             dropText="Drop the later cumulative BEMS file"
             hint="Supports .xls, .xlsx, .csv"
@@ -362,7 +402,7 @@ export default function ThreeFileComparison() {
           />
           <UploadCard
             step={2}
-            title={`File 2 · BEMS ${labels.file2}`}
+            title={`File 2 · BEMS · ${labels.file2}`}
             readyLabel="Validated"
             dropText="Drop the earlier cumulative BEMS file"
             hint="Supports .xls, .xlsx, .csv"
@@ -374,29 +414,45 @@ export default function ThreeFileComparison() {
           />
           <UploadCard
             step={3}
-            title={`File 3 · PFMS ${labels.derived}`}
+            title={`File 3 · PFMS · ${labels.derived}`}
             readyLabel="Grant 038 Ready"
             dropText="Drop the PFMS RptSancDig file"
             hint="Filters Grant 038 (MH 2016 & 4016) automatically"
             active={step === 3}
             onFile={loadPfms}
-            slot={pfms && { ...pfms, detail: `${pfms.size} · Sheet: ${pfms.sheet} · ${pfmsItems.length} codes found` }}
+            slot={pfms && { ...pfms, detail: `${pfms.size} · ${pfms.sheet === 'ALL' ? `All ${pfms.workbook.sheetNames.length} tables` : `Sheet: ${pfms.sheet}`} · ${pfmsItems.length} codes found${pfmsParsed?.period ? ` · ${periodLabel(pfmsParsed.period)}` : ''}` }}
             extra={
-              pfms &&
-              pfms.workbook.sheetNames.length > 1 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {pfms.workbook.sheetNames.map((name) => (
-                    <button
-                      key={name}
-                      type="button"
-                      onClick={() => setPfms((prev) => ({ ...prev, sheet: name }))}
-                      className={`mt-0! px-2.5! py-1! rounded-md! text-[11px]! font-medium! cursor-pointer ${
-                        pfms.sheet === name ? 'bg-[#8E83C9]! text-white!' : 'bg-white! border! border-[#E7E4F0]! text-[#737486]!'
+              pfms && (
+                <div className="space-y-2">
+                  {pfms.workbook.sheetNames.length > 1 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {['ALL', ...pfms.workbook.sheetNames].map((name) => (
+                        <button
+                          key={name}
+                          type="button"
+                          onClick={() => setPfms((prev) => ({ ...prev, sheet: name }))}
+                          className={`mt-0! px-2.5! py-1! rounded-md! text-[11px]! font-medium! cursor-pointer ${
+                            pfms.sheet === name ? 'bg-[#8E83C9]! text-white!' : 'bg-white! border! border-[#E7E4F0]! text-[#737486]!'
+                          }`}
+                        >
+                          {name === 'ALL' ? 'All sheets' : name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {pfmsParsed && pfmsParsed.printedTotals[TARGET_GRANT] !== undefined && (
+                    <p
+                      className={`text-[11px] rounded-md px-2 py-1 ${
+                        Math.abs(pfmsParsed.parsedTotal - pfmsParsed.printedTotals[TARGET_GRANT]) < 0.5
+                          ? 'bg-[#38865B]/10 text-[#38865B]'
+                          : 'bg-[#F1EFFA] text-[#737486]'
                       }`}
                     >
-                      {name}
-                    </button>
-                  ))}
+                      {Math.abs(pfmsParsed.parsedTotal - pfmsParsed.printedTotals[TARGET_GRANT]) < 0.5
+                        ? `✓ Parsed ₹ ${formatINR(pfmsParsed.parsedTotal)} = PFMS Grant 038 total`
+                        : `Parsed ₹ ${formatINR(pfmsParsed.parsedTotal)} vs PFMS Grant 038 total ₹ ${formatINR(pfmsParsed.printedTotals[TARGET_GRANT])} — check the sheet selection`}
+                    </p>
+                  )}
                 </div>
               )
             }
@@ -441,7 +497,7 @@ export default function ThreeFileComparison() {
             <div>
               <h2 className="text-lg font-bold text-[#30313A]">Sheet 1: {labels.derived} (File 1 − File 2)</h2>
               <p className="text-xs text-[#737486] mt-1">
-                {labels.file1} minus {labels.file2}, per budget code, in exact ₹. {derivedRows.length} codes.
+                File 1 ({labels.file1}) minus File 2 ({labels.file2}), per budget code, in exact ₹. {derivedRows.length} codes.
               </p>
             </div>
             <div className="flex items-center gap-3">
@@ -453,10 +509,10 @@ export default function ThreeFileComparison() {
               />
               <button
                 type="button"
-                onClick={() => exportThreeFileToExcel({ derivedRows, finalRows: final?.rows, labels })}
+                onClick={() => exportThreeFileToExcel({ derivedRows, labels, mode: 'sheet1', fileName: `TallyTrace_${safeName(labels.derived)}_Sheet1.xlsx` })}
                 className="mt-0! cursor-pointer"
               >
-                {final ? 'Export workbook (.XLSX)' : 'Export Sheet 1 (.XLSX)'}
+                Export Sheet 1 (.XLSX)
               </button>
             </div>
           </div>
@@ -510,8 +566,21 @@ export default function ThreeFileComparison() {
       {final && (
         <section className="bg-white rounded-2xl border border-[#E7E4F0] shadow-[0_6px_24px_rgba(48,49,58,0.04)] overflow-hidden mb-8">
           <div className="p-6">
-            <h2 className="text-lg font-bold text-[#30313A]">Final comparison: {labels.derived} vs PFMS</h2>
-            <p className="text-xs text-[#737486] mt-1">Diff = derived {labels.derived} − PFMS {labels.derived}, per code, in exact ₹.</p>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-[#30313A]">Final comparison: {labels.derived} vs PFMS</h2>
+                <p className="text-xs text-[#737486] mt-1">Diff = derived {labels.derived} − PFMS {labels.derived}, per code, in exact ₹.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  exportThreeFileToExcel({ derivedRows, finalRows: final.rows, labels, mode: 'final', fileName: `TallyTrace_${safeName(labels.derived)}_Final_Comparison.xlsx` })
+                }
+                className="mt-0! cursor-pointer"
+              >
+                Export Final Comparison (.XLSX)
+              </button>
+            </div>
             <div className="flex flex-wrap gap-2 mt-4">
               {chip('all', 'All', final.rows.length)}
               {chip('attention', 'Needs attention', attentionCount)}

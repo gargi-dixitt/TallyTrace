@@ -6,8 +6,10 @@ import { STATUS_LABELS, NOTE_LABELS } from './derive';
  *   Sheet1_Derived     – File 1 vs File 2 per code, Difference = File 1 − File 2 (live formula)
  *   Final_Comparison   – derived month vs PFMS, Diff = derived − PFMS (live formula) + status
  * Final_Comparison is only added once a PFMS file has been compared.
+ *
+ * mode: 'sheet1' -> Sheet 1 only | 'final' -> Final_Comparison first, Sheet 1 kept as the 2nd tab | 'both' -> Sheet 1 then Final.
  */
-export function exportThreeFileToExcel({ derivedRows, finalRows, labels, fileName = 'TallyTrace_ThreeFile_Comparison.xlsx' }) {
+export function exportThreeFileToExcel({ derivedRows, finalRows, labels, mode = 'both', fileName = 'TallyTrace_ThreeFile_Comparison.xlsx' }) {
   if (!derivedRows || derivedRows.length === 0) return;
 
   const workbook = XLSX.utils.book_new();
@@ -42,9 +44,9 @@ export function exportThreeFileToExcel({ derivedRows, finalRows, labels, fileNam
   ]);
   const ws1 = XLSX.utils.aoa_to_sheet(a1);
   ws1['!cols'] = [{ wch: 36 }, { wch: 10 }, { wch: 24 }, { wch: 24 }, { wch: 28 }, { wch: 24 }];
-  XLSX.utils.book_append_sheet(workbook, ws1, 'Sheet1_Derived');
 
   // ---- Final comparison (derived vs PFMS) ----
+  let finalSheet = null;
   if (finalRows && finalRows.length > 0) {
     const a2 = [
       [todayStr, '', '', '', '', ''],
@@ -74,7 +76,18 @@ export function exportThreeFileToExcel({ derivedRows, finalRows, labels, fileNam
     ]);
     const ws2 = XLSX.utils.aoa_to_sheet(a2);
     ws2['!cols'] = [{ wch: 36 }, { wch: 10 }, { wch: 26 }, { wch: 26 }, { wch: 16 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(workbook, ws2, 'Final_Comparison');
+    finalSheet = ws2;
+  }
+
+  const addDerived = () => XLSX.utils.book_append_sheet(workbook, ws1, 'Sheet1_Derived');
+  const addFinal = () => finalSheet && XLSX.utils.book_append_sheet(workbook, finalSheet, 'Final_Comparison');
+  if (mode === 'sheet1') addDerived();
+  else if (mode === 'final' && finalSheet) {
+    addFinal();
+    addDerived();
+  } else {
+    addDerived();
+    addFinal();
   }
 
   XLSX.writeFile(workbook, fileName);
