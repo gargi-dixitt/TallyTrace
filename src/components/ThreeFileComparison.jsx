@@ -3,6 +3,7 @@ import { readExcelFileToRows, parseReport, detectReportMultiplier } from '../par
 import { buildCodeSummaryTable } from '../tables';
 import { readComparisonWorkbook, runStage2CrossCheck } from '../crosscheck';
 import { parsePfmsWorkbook, looksLikeConvertedPdf } from '../pfmsFlexible';
+import { readPdfToWorkbook } from '../pfmsPdf';
 import { detectPeriod, periodLabel, derivedMonthLabel, endMonthKey } from '../period';
 import { deriveMonthlyRows, describeDerivation, finalizeComparison, STATUS_LABELS, NOTE_LABELS } from '../derive';
 import { exportThreeFileToExcel } from '../exportFeature2';
@@ -24,7 +25,6 @@ const STATUS_STYLES = {
   NIL_IN_BOTH: 'bg-[#F1EFFA] text-[#737486]',
 };
 
-const TARGET_GRANT = '038';
 const safeName = (text) => String(text).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'Period';
 
 const UploadIcon = () => (
@@ -39,7 +39,7 @@ function StepBadge({ n }) {
   );
 }
 
-function UploadCard({ step, title, readyLabel, dropText, hint, slot, active, onFile, extra, footerLeft }) {
+function UploadCard({ step, title, readyLabel, dropText, hint, slot, active, onFile, extra, footerLeft, accept = '.xls,.xlsx,.csv' }) {
   const inputRef = useRef(null);
   const [drag, setDrag] = useState(false);
 
@@ -48,7 +48,7 @@ function UploadCard({ step, title, readyLabel, dropText, hint, slot, active, onF
       <input
         ref={inputRef}
         type="file"
-        accept=".xls,.xlsx,.csv"
+        accept={accept}
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.[0]) onFile(e.target.files[0]);
@@ -133,10 +133,15 @@ export default function ThreeFileComparison() {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('all');
 
-  const checkExt = (file) => {
+  const checkExt = (file, allowPdf = false) => {
     const ext = file.name.split('.').pop()?.toLowerCase();
-    if (!['xls', 'xlsx', 'csv'].includes(ext)) {
-      setError('Unsupported file format. Please upload an .xls, .xlsx, or .csv workbook.');
+    const allowed = allowPdf ? ['xls', 'xlsx', 'csv', 'pdf'] : ['xls', 'xlsx', 'csv'];
+    if (!allowed.includes(ext)) {
+      setError(
+        allowPdf
+          ? 'Unsupported file format. Please upload the PFMS report as .pdf, .xls, .xlsx, or .csv.'
+          : 'Unsupported file format. Please upload an .xls, .xlsx, or .csv workbook.'
+      );
       return null;
     }
     return ext;
@@ -166,21 +171,32 @@ export default function ThreeFileComparison() {
   };
 
   const loadPfms = async (file) => {
-    const ext = checkExt(file);
+    const ext = checkExt(file, true);
     if (!ext) return;
     setError('');
-    setBusy(`Scanning Grant 038 (MH 2016 / 4016) leaf nodes in ${file.name}…`);
+    setBusy(ext === 'pdf' ? `Reading text from ${file.name}…` : `Scanning Grant 038 (MH 2016 / 4016) leaf nodes in ${file.name}…`);
     try {
-      const workbook = await readComparisonWorkbook(file);
+      let workbook;
+      if (ext === 'pdf') {
+        workbook = await readPdfToWorkbook(file);
+        if (workbook.textItemCount === 0) {
+          setError('This PDF has no selectable text — it looks like a scanned image. Download the report from PFMS again as a text PDF, or export it to Excel.');
+          return;
+        }
+      } else {
+        workbook = await readComparisonWorkbook(file);
+      }
       setPfms({
         name: file.name,
         size: formatFileSize(file.size),
         format: ext.toUpperCase(),
         workbook,
-        sheet: looksLikeConvertedPdf(workbook.sheetNames) ? 'ALL' : workbook.sheetNames[workbook.sheetNames.length - 1],
+        sheet: workbook.isPdf || looksLikeConvertedPdf(workbook.sheetNames) ? 'ALL' : workbook.sheetNames[workbook.sheetNames.length - 1],
       });
-    } catch {
-      setError('Unable to read the PFMS Classified Abstract file. Please verify the workbook format.');
+    } catch (err) {
+      if (err && err.name === 'PasswordException') setError('This PDF is password-protected. Remove the password and upload it again.');
+      else if (ext === 'pdf') setError('Unable to read this PDF. Make sure it is the PFMS Classified Abstract downloaded as a text PDF.');
+      else setError('Unable to read the PFMS Classified Abstract file. Please verify the workbook format.');
     } finally {
       setBusy('');
     }
@@ -216,6 +232,8 @@ export default function ThreeFileComparison() {
 
   const pfmsParsed = useMemo(() => (pfms ? parsePfmsWorkbook(pfms.workbook, pfms.sheet) : null), [pfms]);
   const pfmsItems = useMemo(() => (pfmsParsed ? pfmsParsed.items : []), [pfmsParsed]);
+  const totalsMatch = !!pfmsParsed && pfmsParsed.expectedTotal !== undefined && Math.abs(pfmsParsed.parsedTotal - pfmsParsed.expectedTotal) < 0.5;
+  const totalsMismatch = !!pfmsParsed && pfmsParsed.expectedTotal !== undefined && !totalsMatch;
 
   // ---- labels: typed by user > detected from the files > neutral default ----
   const autoLabels = {
@@ -251,6 +269,12 @@ export default function ThreeFileComparison() {
     extraWarnings.push({
       level: 'warn',
       text: `PFMS figures are labelled “${pfmsParsed.figuresIn}”, but TallyTrace reads them as exact ₹.`,
+    });
+  }
+  if (pfms?.workbook?.isPdf && pfms.workbook.stats.skippedLeafRows > 0) {
+    extraWarnings.push({
+      level: 'warn',
+      text: `${pfms.workbook.stats.skippedLeafRows} account row(s) in the PDF could not be read. Check the totals check under File 3 before relying on the diff.`,
     });
   }
   const allWarnings = [...extraWarnings, ...warnings];
@@ -416,15 +440,16 @@ export default function ThreeFileComparison() {
             step={3}
             title={`File 3 · PFMS · ${labels.derived}`}
             readyLabel="Grant 038 Ready"
-            dropText="Drop the PFMS RptSancDig file"
-            hint="Filters Grant 038 (MH 2016 & 4016) automatically"
+            dropText="Drop the PFMS RptSancDig file (PDF or Excel)"
+            hint="PDF, .xls or .xlsx · Filters Grant 038 (MH 2016 & 4016) automatically"
+            accept=".xls,.xlsx,.csv,.pdf"
             active={step === 3}
             onFile={loadPfms}
-            slot={pfms && { ...pfms, detail: `${pfms.size} · ${pfms.sheet === 'ALL' ? `All ${pfms.workbook.sheetNames.length} tables` : `Sheet: ${pfms.sheet}`} · ${pfmsItems.length} codes found${pfmsParsed?.period ? ` · ${periodLabel(pfmsParsed.period)}` : ''}` }}
+            slot={pfms && { ...pfms, detail: `${pfms.size} · ${pfms.workbook.isPdf ? `${pfms.workbook.sheetNames.length} pages` : pfms.sheet === 'ALL' ? `All ${pfms.workbook.sheetNames.length} tables` : `Sheet: ${pfms.sheet}`} · ${pfmsItems.length} codes found${pfmsParsed?.period ? ` · ${periodLabel(pfmsParsed.period)}` : ''}` }}
             extra={
               pfms && (
                 <div className="space-y-2">
-                  {pfms.workbook.sheetNames.length > 1 && (
+                  {pfms.workbook.sheetNames.length > 1 && !pfms.workbook.isPdf && (
                     <div className="flex flex-wrap gap-1.5">
                       {['ALL', ...pfms.workbook.sheetNames].map((name) => (
                         <button
@@ -440,18 +465,24 @@ export default function ThreeFileComparison() {
                       ))}
                     </div>
                   )}
-                  {pfmsParsed && pfmsParsed.printedTotals[TARGET_GRANT] !== undefined && (
-                    <p
-                      className={`text-[11px] rounded-md px-2 py-1 ${
-                        Math.abs(pfmsParsed.parsedTotal - pfmsParsed.printedTotals[TARGET_GRANT]) < 0.5
-                          ? 'bg-[#38865B]/10 text-[#38865B]'
-                          : 'bg-[#F1EFFA] text-[#737486]'
-                      }`}
-                    >
-                      {Math.abs(pfmsParsed.parsedTotal - pfmsParsed.printedTotals[TARGET_GRANT]) < 0.5
-                        ? `✓ Parsed ₹ ${formatINR(pfmsParsed.parsedTotal)} = PFMS Grant 038 total`
-                        : `Parsed ₹ ${formatINR(pfmsParsed.parsedTotal)} vs PFMS Grant 038 total ₹ ${formatINR(pfmsParsed.printedTotals[TARGET_GRANT])} — check the sheet selection`}
+                  {pfmsParsed && pfmsParsed.expectedTotal !== undefined && (
+                    <p className={`text-[11px] rounded-md px-2 py-1 ${totalsMatch ? 'bg-[#38865B]/10 text-[#38865B]' : 'bg-[#C65C65]/10 text-[#C65C65]'}`}>
+                      {totalsMatch
+                        ? `✓ Parsed ₹ ${formatINR(pfmsParsed.parsedTotal)} = PFMS ${pfmsParsed.expectedSource}`
+                        : `Parsed ₹ ${formatINR(pfmsParsed.parsedTotal)} but PFMS ${pfmsParsed.expectedSource} is ₹ ${formatINR(pfmsParsed.expectedTotal)} — ${pfms.workbook.isPdf ? 'the PDF may not have been read correctly' : 'check the sheet selection'}`}
                     </p>
+                  )}
+                  {pfms.workbook.isPdf && (
+                    <details className="text-[11px] text-[#737486]" open={pfmsItems.length === 0 || totalsMismatch}>
+                      <summary className="cursor-pointer font-medium">What the app read from the PDF</summary>
+                      <p className="mt-1">
+                        {pfms.workbook.stats.leafRows} account rows read
+                        {pfms.workbook.stats.skippedLeafRows > 0 ? `, ${pfms.workbook.stats.skippedLeafRows} could not be read` : ''}.
+                      </p>
+                      <pre className="mt-1 max-h-32 overflow-auto rounded-md bg-white border border-[#E7E4F0] p-2 whitespace-pre-wrap">
+                        {pfms.workbook.preview.join('\n')}
+                      </pre>
+                    </details>
                   )}
                 </div>
               )
@@ -471,7 +502,9 @@ export default function ThreeFileComparison() {
 
       {pfms && pfmsItems.length === 0 && (
         <div className="mb-6 rounded-2xl bg-[#C65C65]/10 border border-[#C65C65]/30 px-5 py-4 text-sm text-[#C65C65]">
-          No Grant 038 (MH 2016 / 4016) 15-digit rows were found in sheet “{pfms.sheet}”. Pick another sheet or check the file.
+          {pfms.workbook.isPdf
+            ? 'No Grant 038 (MH 2016 / 4016) account rows were found in this PDF. Open “What the app read from the PDF” below to see what was extracted.'
+            : `No Grant 038 (MH 2016 / 4016) 15-digit rows were found in sheet “${pfms.sheet}”. Pick another sheet or check the file.`}
         </div>
       )}
 

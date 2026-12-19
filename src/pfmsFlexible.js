@@ -68,13 +68,14 @@ function detectColumns(rows) {
   return { headerIdx, charged, voted, acct, desc };
 }
 
-function parseSheet(rows, ctx) {
+function parseSheet(rows, ctx, opts = {}) {
   const items = [];
   const printedTotals = {};
+  const mhTotals = {};
   let grant = ctx.grant;
   const found = detectColumns(rows);
   const cols = found || ctx.cols;
-  if (!cols) return { items, printedTotals, ctx, skipped: true };
+  if (!cols) return { items, printedTotals, mhTotals, ctx, skipped: true };
 
   const start = found ? found.headerIdx + 1 : 0;
   for (let r = start; r < rows.length; r++) {
@@ -85,7 +86,8 @@ function parseSheet(rows, ctx) {
       if (m) {
         grant = m[1];
         // A banner row with no description / account head carries the grant's printed total.
-        if (!norm(row[cols.desc]) && !norm(row[cols.acct])) {
+        const hasAmounts = (cols.charged !== -1 && norm(row[cols.charged]) !== '') || (cols.voted !== -1 && norm(row[cols.voted]) !== '');
+        if (!norm(row[cols.desc]) && !norm(row[cols.acct]) && hasAmounts) {
           const total =
             (cols.charged !== -1 ? parseAmount(row[cols.charged]) : 0) + (cols.voted !== -1 ? parseAmount(row[cols.voted]) : 0);
           if (printedTotals[m[1]] === undefined) printedTotals[m[1]] = total;
@@ -95,7 +97,12 @@ function parseSheet(rows, ctx) {
     }
 
     const acctRaw = norm(row[cols.acct]).replace(/[\s\-/\\]+/g, '');
-    const inTarget = grant === TARGET_GRANT || grant === null;
+    // Major-head subtotal rows ("2016", "4016") — used as an independent check on the parsed total.
+    if (/^(2016|4016)$/.test(acctRaw) && mhTotals[acctRaw] === undefined) {
+      mhTotals[acctRaw] =
+        (cols.charged !== -1 ? parseAmount(row[cols.charged]) : 0) + (cols.voted !== -1 ? parseAmount(row[cols.voted]) : 0);
+    }
+    const inTarget = opts.ignoreGrant || grant === TARGET_GRANT || grant === null;
     const inMajorHead = acctRaw.startsWith('2016') || acctRaw.startsWith('4016');
     if (!(/^\d{15}$/.test(acctRaw) && inTarget && inMajorHead)) continue;
 
@@ -104,18 +111,22 @@ function parseSheet(rows, ctx) {
     items.push({ code: `00${acctRaw.slice(-2)}`, head: norm(row[cols.desc]), amount });
   }
 
-  return { items, printedTotals, ctx: { grant, cols }, skipped: false };
+  return { items, printedTotals, mhTotals, ctx: { grant, cols }, skipped: false };
 }
 
 /**
  * @param workbook { sheetNames, sheetsMap } as returned by readComparisonWorkbook
  * @param sheet    'ALL' to read every sheet in order (grant context carries over), or one sheet name
- * @returns { items:[{code, head, pfmsExpenditure}], parsedTotal, printedTotals, period, figuresIn }
+ * @param options  { ignoreGrant } — PDF input has no reliable grant label position, so the major-head filter (2016/4016)
+ *                 plus the total check below do the work instead (default: on for PDF workbooks)
+ * @returns { items:[{code, head, pfmsExpenditure}], parsedTotal, printedTotals, expectedTotal, expectedSource, period, figuresIn }
  */
-export function parsePfmsWorkbook(workbook, sheet = 'ALL') {
+export function parsePfmsWorkbook(workbook, sheet = 'ALL', options = {}) {
+  const ignoreGrant = options.ignoreGrant ?? workbook.source === 'pdf';
   const names = sheet === 'ALL' ? workbook.sheetNames : [sheet];
   const map = new Map();
   const printedTotals = {};
+  const mhTotals = {};
   let ctx = { grant: null, cols: null };
   let period = null;
   let figuresIn = null;
@@ -128,8 +139,9 @@ export function parsePfmsWorkbook(workbook, sheet = 'ALL') {
       if (m) figuresIn = m[1];
     }
 
-    const res = parseSheet(rows, ctx);
+    const res = parseSheet(rows, ctx, { ignoreGrant });
     ctx = res.ctx;
+    for (const [mh, v] of Object.entries(res.mhTotals)) if (mhTotals[mh] === undefined) mhTotals[mh] = v;
     for (const [g, v] of Object.entries(res.printedTotals)) if (printedTotals[g] === undefined) printedTotals[g] = v;
     for (const it of res.items) {
       const existing = map.get(it.code);
@@ -143,9 +155,18 @@ export function parsePfmsWorkbook(workbook, sheet = 'ALL') {
 
   const items = Array.from(map.values());
   const parsedTotal = Math.round(items.reduce((s, i) => s + i.pfmsExpenditure, 0) * 100) / 100;
-  return { items, parsedTotal, printedTotals, period, figuresIn };
+  let expectedTotal;
+  let expectedSource = null;
+  if (Object.keys(mhTotals).length > 0) {
+    expectedTotal = Math.round(Object.values(mhTotals).reduce((a, b) => a + b, 0) * 100) / 100;
+    expectedSource = 'major head totals (2016 + 4016)';
+  } else if (printedTotals[TARGET_GRANT] !== undefined) {
+    expectedTotal = printedTotals[TARGET_GRANT];
+    expectedSource = 'Grant 038 total';
+  }
+  return { items, parsedTotal, printedTotals, expectedTotal, expectedSource, period, figuresIn };
 }
 
-/** True when the workbook looks like a PDF→Excel conversion (Table 1, Table 2, …). */
+/** True when the workbook looks like a PDF→Excel conversion (Table 1, Table 2, …) or a PDF read directly (Page 1, …). */
 export const looksLikeConvertedPdf = (sheetNames) =>
-  sheetNames.length >= 2 && sheetNames.filter((n) => /^table\s*\d+$/i.test(n.trim())).length >= 2;
+  sheetNames.length >= 2 && sheetNames.filter((n) => /^(table|page)\s*\d+$/i.test(n.trim())).length >= 2;
